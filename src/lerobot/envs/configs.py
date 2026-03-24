@@ -397,19 +397,23 @@ class PourProxyEnv(EnvConfig):
     obs_type: str = "pixels_agent_pos"
     render_mode: str = "rgb_array"
     camera_name: str = "corner2"
-    observation_height: int = 256
-    observation_width: int = 256
+    observation_height: int = 384
+    observation_width: int = 384
+    render_supersample: int = 1
+    postprocess_render: bool = True
     features: dict[str, PolicyFeature] = field(
         default_factory=lambda: {
             ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(4,)),
-            "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(4,)),
-            "pixels": PolicyFeature(type=FeatureType.VISUAL, shape=(256, 256, 3)),
+            "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(39,)),
+            "stage_id": PolicyFeature(type=FeatureType.ENV, shape=(1,)),
+            "pixels": PolicyFeature(type=FeatureType.VISUAL, shape=(384, 384, 3)),
         }
     )
     features_map: dict[str, str] = field(
         default_factory=lambda: {
             ACTION: ACTION,
             "agent_pos": OBS_STATE,
+            "stage_id": OBS_ENV_STATE,
             "pixels": OBS_IMAGE,
         }
     )
@@ -422,6 +426,8 @@ class PourProxyEnv(EnvConfig):
             "camera_name": self.camera_name,
             "observation_height": self.observation_height,
             "observation_width": self.observation_width,
+            "render_supersample": self.render_supersample,
+            "postprocess_render": self.postprocess_render,
             "max_episode_steps": self.episode_length,
         }
 

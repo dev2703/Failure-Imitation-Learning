@@ -22,9 +22,11 @@ class PourProxyEnv(gym.Env):
         obs_type: str = "pixels_agent_pos",
         render_mode: str = "rgb_array",
         camera_name: str = "corner2",
-        observation_height: int = 256,
-        observation_width: int = 256,
+        observation_height: int = 384,
+        observation_width: int = 384,
         max_episode_steps: int = 500,
+        render_supersample: int = 1,
+        postprocess_render: bool = True,
     ):
         super().__init__()
         self.obs_type = obs_type
@@ -33,11 +35,15 @@ class PourProxyEnv(gym.Env):
         self.observation_height = observation_height
         self.observation_width = observation_width
         self._max_episode_steps = max_episode_steps
+        self.render_supersample = max(1, int(render_supersample))
+        self.postprocess_render = postprocess_render
         self._global_steps = 0
         self._stage_idx = 0
         self._steps_in_stage = 0
 
         self._stages = self._build_stages()
+        probe_obs, _ = self._stages[0]["env"].reset(seed=42)
+        self._state_dim = int(probe_obs.shape[0])
         self._last_raw_obs: np.ndarray | None = None
 
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
@@ -50,7 +56,8 @@ class PourProxyEnv(gym.Env):
                         shape=(observation_height, observation_width, 3),
                         dtype=np.uint8,
                     ),
-                    "agent_pos": spaces.Box(low=-1000.0, high=1000.0, shape=(4,), dtype=np.float32),
+                    "agent_pos": spaces.Box(low=-1000.0, high=1000.0, shape=(self._state_dim,), dtype=np.float32),
+                    "stage_id": spaces.Box(low=0, high=10, shape=(1,), dtype=np.int32),
                 }
             )
         elif self.obs_type == "pixels":
@@ -62,6 +69,7 @@ class PourProxyEnv(gym.Env):
                         shape=(observation_height, observation_width, 3),
                         dtype=np.uint8,
                     ),
+                    "stage_id": spaces.Box(low=0, high=10, shape=(1,), dtype=np.int32),
                 }
             )
         else:
@@ -82,25 +90,44 @@ class PourProxyEnv(gym.Env):
 
     @property
     def expert_policy(self):
-        return self._stages[self._stage_idx]["policy"]
+        safe_idx = min(self._stage_idx, len(self._stages) - 1)
+        return self._stages[safe_idx]["policy"]
 
     def _active_stage(self):
-        return self._stages[self._stage_idx]
+        safe_idx = min(self._stage_idx, len(self._stages) - 1)
+        return self._stages[safe_idx]
 
     def _render_frame(self) -> np.ndarray:
         frame = self._active_stage()["env"].render()
         if self.camera_name == "corner2":
             frame = np.flip(frame, (0, 1))
-        frame = cv2.resize(
-            frame, (self.observation_width, self.observation_height), interpolation=cv2.INTER_AREA
-        )
+
+        # Optional supersampling pass to reduce aliasing artifacts.
+        if self.render_supersample > 1:
+            hi_w = self.observation_width * self.render_supersample
+            hi_h = self.observation_height * self.render_supersample
+            frame = cv2.resize(frame, (hi_w, hi_h), interpolation=cv2.INTER_CUBIC)
+            frame = cv2.resize(
+                frame, (self.observation_width, self.observation_height), interpolation=cv2.INTER_LANCZOS4
+            )
+        else:
+            frame = cv2.resize(
+                frame, (self.observation_width, self.observation_height), interpolation=cv2.INTER_LANCZOS4
+            )
+
+        if self.postprocess_render:
+            # Mild post-process for less flat synthetic look.
+            frame = cv2.GaussianBlur(frame, (0, 0), 0.6)
+            frame = cv2.addWeighted(frame, 1.12, frame, 0.0, 0)
+            frame = np.clip(frame, 0, 255).astype(np.uint8)
         return frame.astype(np.uint8)
 
     def _format_obs(self, raw_obs: np.ndarray) -> dict[str, np.ndarray]:
         pixels = self._render_frame()
+        stage_id = np.array([self._stage_idx], dtype=np.int32)
         if self.obs_type == "pixels":
-            return {"pixels": pixels}
-        return {"pixels": pixels, "agent_pos": raw_obs[:4].astype(np.float32)}
+            return {"pixels": pixels, "stage_id": stage_id}
+        return {"pixels": pixels, "agent_pos": raw_obs.astype(np.float32), "stage_id": stage_id}
 
     def reset(self, seed: int | None = None, **kwargs):
         del kwargs
@@ -124,13 +151,15 @@ class PourProxyEnv(gym.Env):
         stage_success = bool(info.get("success", 0))
         stage_done = stage_success or terminated or truncated
         done = False
+        completed_all_stages = False
 
         if stage_done:
-            self._stage_idx += 1
             self._steps_in_stage = 0
-            if self._stage_idx >= len(self._stages):
+            if self._stage_idx >= len(self._stages) - 1:
                 done = True
+                completed_all_stages = True
             else:
+                self._stage_idx += 1
                 raw_obs, _ = self._active_stage()["env"].reset()
                 self._last_raw_obs = raw_obs
 
@@ -140,7 +169,7 @@ class PourProxyEnv(gym.Env):
         obs = self._format_obs(self._last_raw_obs)
         shaped_reward = float(reward) + (5.0 if stage_success else 0.0)
         info = {
-            "is_success": done and (self._stage_idx >= len(self._stages)),
+            "is_success": completed_all_stages,
             "stage_success": stage_success,
             "stage_name": self._active_stage()["name"] if not done else "done",
         }
@@ -153,7 +182,11 @@ class PourProxyEnv(gym.Env):
 
     def close(self):
         for stage in self._stages:
-            stage["env"].close()
+            try:
+                stage["env"].close()
+            except Exception:
+                # Some headless configurations can emit GLFW teardown errors.
+                pass
 
 
 def create_pour_proxy_envs(
